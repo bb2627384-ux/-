@@ -1,0 +1,384 @@
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_from_directory, current_app
+from flask_login import login_required, current_user
+from flask_socketio import emit, join_room, leave_room
+from werkzeug.utils import secure_filename
+from sqlalchemy import func
+from app import db, socketio
+from models import User, Post, Story, Comment, Like, Message, Notification, PollOption, PollVote, StoryView
+from datetime import datetime, timedelta
+import os
+import uuid
+
+main = Blueprint('main', __name__)
+
+def allowed_file(filename, allowed_extensions):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in allowed_extensions
+
+@main.route('/')
+@login_required
+def index():
+    posts = Post.query.order_by(Post.created_at.desc()).limit(20).all()
+    stories = Story.query.filter(
+        Story.created_at >= datetime.utcnow() - timedelta(hours=24)
+    ).order_by(Story.created_at.desc()).limit(20).all()
+    suggested_users = User.query.filter(
+        User.id != current_user.id,
+        ~User.id.in_([f.id for f in current_user.following.all()])
+    ).order_by(func.random()).limit(5).all()
+    
+    return render_template('index.html', 
+                         posts=posts, 
+                         stories=stories, 
+                         suggested_users=suggested_users,
+                         Comment=Comment)
+
+@main.route('/profile/<username>')
+@login_required
+def user_profile(username):
+    user = User.query.filter_by(username=username).first_or_404()
+    posts = Post.query.filter_by(user_id=user.id, is_active=True).order_by(Post.created_at.desc()).all()
+    yesterday = datetime.utcnow() - timedelta(days=1)
+    stories = Story.query.filter(
+        Story.user_id == user.id,
+        Story.created_at > yesterday,
+        Story.is_active == True
+    ).order_by(Story.created_at.desc()).all()
+    is_following = current_user.is_following(user) if user.id != current_user.id else False
+    
+    return render_template('profile.html', 
+                         user=user, 
+                         posts=posts, 
+                         stories=stories,
+                         is_following=is_following,
+                         is_own_profile=(user.id == current_user.id),
+                         Comment=Comment)
+
+# ✅ صفحة تعديل الملف الشخصي
+@main.route('/edit_profile', methods=['GET', 'POST'])
+@login_required
+def edit_profile():
+    if request.method == 'POST':
+        full_name = request.form.get('full_name', '').strip()
+        bio = request.form.get('bio', '').strip()
+        location = request.form.get('location', '').strip()
+        website = request.form.get('website', '').strip()
+
+        current_user.full_name = full_name or current_user.full_name
+        current_user.bio = bio
+        current_user.location = location
+        current_user.website = website
+
+        # صورة البروفايل
+        if 'avatar' in request.files:
+            avatar_file = request.files['avatar']
+            if avatar_file and avatar_file.filename != '' and allowed_file(avatar_file.filename, {'png','jpg','jpeg','gif','webp'}):
+                avatar_name = secure_filename(f"{uuid.uuid4().hex}_{avatar_file.filename}")
+                avatar_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'avatars', avatar_name)
+                os.makedirs(os.path.dirname(avatar_path), exist_ok=True)
+                avatar_file.save(avatar_path)
+                current_user.avatar = avatar_name
+            elif avatar_file and avatar_file.filename != '':
+                flash('نوع ملف الصورة الشخصية غير مدعوم', 'error')
+                return redirect(url_for('main.edit_profile'))
+
+        # صورة الغلاف
+        if 'cover' in request.files:
+            cover_file = request.files['cover']
+            if cover_file and cover_file.filename != '' and allowed_file(cover_file.filename, {'png','jpg','jpeg','gif','webp'}):
+                cover_name = secure_filename(f"{uuid.uuid4().hex}_{cover_file.filename}")
+                cover_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'covers', cover_name)
+                os.makedirs(os.path.dirname(cover_path), exist_ok=True)
+                cover_file.save(cover_path)
+                current_user.cover_image = cover_name
+            elif cover_file and cover_file.filename != '':
+                flash('نوع ملف الغلاف غير مدعوم', 'error')
+                return redirect(url_for('main.edit_profile'))
+
+        try:
+            db.session.commit()
+            flash('تم تحديث الملف الشخصي بنجاح', 'success')
+        except Exception as e:
+            db.session.rollback()
+            current_app.logger.exception('خطأ أثناء تحديث الملف الشخصي:')
+            flash('حدث خطأ أثناء حفظ التغييرات', 'error')
+
+        return redirect(url_for('main.user_profile', username=current_user.username))
+
+    return render_template('edit_profile.html', user=current_user)
+
+@main.route('/follow/<int:user_id>', methods=['POST'])
+@login_required
+def follow_user(user_id):
+    user = User.query.get_or_404(user_id)
+    if user.id == current_user.id:
+        return jsonify({'error': 'لا يمكنك متابعة نفسك'}), 400
+    if current_user.is_following(user):
+        current_user.unfollow(user)
+        action = 'unfollow'
+    else:
+        current_user.follow(user)
+        action = 'follow'
+        notification = Notification(
+            user_id=user.id,
+            from_user_id=current_user.id,
+            title='متابع جديد',
+            message=f'{current_user.full_name} بدأ بمتابعتك',
+            notification_type='follow'
+        )
+        db.session.add(notification)
+    try:
+        db.session.commit()
+        return jsonify({'status': 'success', 'action': action})
+    except:
+        db.session.rollback()
+        return jsonify({'error': 'حدث خطأ'}), 500
+
+@main.route('/share_post/<int:post_id>', methods=['POST'])
+@login_required
+def share_post(post_id):
+    original_post = Post.query.get_or_404(post_id)
+    existing_share = Post.query.filter_by(
+        user_id=current_user.id,
+        original_post_id=post_id
+    ).first()
+    if existing_share:
+        return jsonify({'error': 'لقد قمت بمشاركة هذا المنشور مسبقاً'}), 400
+    share_content = request.form.get('content', '').strip()
+    shared_post = Post(
+        content=share_content,
+        user_id=current_user.id,
+        original_post_id=post_id,
+        post_type='share'
+    )
+    try:
+        db.session.add(shared_post)
+        if original_post.user_id != current_user.id:
+            notification = Notification(
+                user_id=original_post.user_id,
+                from_user_id=current_user.id,
+                title='مشاركة منشور',
+                message=f'{current_user.full_name} قام بمشاركة منشورك',
+                notification_type='share',
+                post_id=post_id
+            )
+            db.session.add(notification)
+            socketio.emit('new_notification', {
+                'user_id': original_post.user_id,
+                'message': f'{current_user.full_name} قام بمشاركة منشورك',
+                'timestamp': datetime.utcnow().isoformat()
+            }, room=f'user_{original_post.user_id}')
+        db.session.commit()
+        return jsonify({'status': 'success', 'message': 'تمت مشاركة المنشور بنجاح'})
+    except:
+        db.session.rollback()
+        return jsonify({'error': 'حدث خطأ أثناء مشاركة المنشور'}), 500
+
+@main.route('/create_post', methods=['POST'])
+@login_required
+def create_post():
+    content = request.form.get('content', '').strip()
+    post_type = request.form.get('post_type', 'text')
+    location_name = request.form.get('location_name')
+    if not content and post_type == 'text':
+        flash('يرجى إدخال محتوى المنشور', 'error')
+        return redirect(url_for('main.index'))
+    post = Post(
+        user_id=current_user.id,
+        content=content,
+        post_type=post_type,
+        location_name=location_name
+    )
+    if post_type == 'image' and 'image' in request.files:
+        file = request.files['image']
+        if file and allowed_file(file.filename, ['png','jpg','jpeg','gif','webp']):
+            filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+            filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], 'posts', filename)
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            file.save(filepath)
+            post.image_url = filename
+    elif post_type == 'video' and 'video' in request.files:
+        file = request.files['video']
+        if file and allowed_file(file.filename, ['mp4','webm','ogg']):
+            filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+            filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], 'posts', filename)
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            file.save(filepath)
+            post.video_url = filename
+    elif post_type == 'poll':
+        poll_options = request.form.getlist('poll_options[]')
+        if len(poll_options) < 2:
+            flash('يجب إضافة خيارين على الأقل للاستطلاع', 'error')
+            return redirect(url_for('main.index'))
+    try:
+        db.session.add(post)
+        db.session.commit()
+        if post_type == 'poll':
+            for option_text in poll_options:
+                if option_text.strip():
+                    option = PollOption(post_id=post.id, text=option_text.strip())
+                    db.session.add(option)
+            db.session.commit()
+        flash('تم نشر المنشور بنجاح', 'success')
+    except:
+        db.session.rollback()
+        flash('حدث خطأ أثناء نشر المنشور', 'error')
+    return redirect(url_for('main.index'))
+
+@main.route('/create_story', methods=['POST'])
+@login_required
+def create_story():
+    content = request.form.get('content', '').strip()
+    filter_name = request.form.get('filter_name', '')
+    if 'story_media' not in request.files:
+        flash('يرجى اختيار صورة أو فيديو للقصة', 'error')
+        return redirect(url_for('main.index'))
+    file = request.files['story_media']
+    if not file or file.filename == '':
+        flash('يرجى اختيار ملف صحيح', 'error')
+        return redirect(url_for('main.index'))
+    story = Story(
+        user_id=current_user.id,
+        content=content,
+        filter_name=filter_name
+    )
+    if allowed_file(file.filename, ['png','jpg','jpeg','gif','webp']):
+        filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+        filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], 'stories', filename)
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        file.save(filepath)
+        story.image_url = filename
+    elif allowed_file(file.filename, ['mp4','webm','ogg']):
+        filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+        filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], 'stories', filename)
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        file.save(filepath)
+        story.video_url = filename
+    else:
+        flash('نوع الملف غير مدعوم', 'error')
+        return redirect(url_for('main.index'))
+    try:
+        db.session.add(story)
+        db.session.commit()
+        flash('تم إضافة القصة بنجاح', 'success')
+    except:
+        db.session.rollback()
+        flash('حدث خطأ أثناء إضافة القصة', 'error')
+    return redirect(url_for('main.index'))
+
+@main.route('/story/<int:story_id>')
+@login_required
+def view_story(story_id):
+    story = Story.query.get_or_404(story_id)
+    if story.is_expired():
+        flash('هذه القصة منتهية الصلاحية', 'error')
+        return redirect(url_for('main.index'))
+    if not story.is_viewed_by(current_user):
+        view = StoryView(user_id=current_user.id, story_id=story.id)
+        db.session.add(view)
+        db.session.commit()
+    user_stories = Story.query.filter(
+        Story.user_id == story.user_id,
+        Story.created_at > datetime.utcnow() - timedelta(days=1),
+        Story.is_active == True
+    ).order_by(Story.created_at.asc()).all()
+    return render_template('story_viewer.html', story=story, user_stories=user_stories)
+
+@main.route('/like_post/<int:post_id>', methods=['POST'])
+@login_required
+def like_post(post_id):
+    post = Post.query.get_or_404(post_id)
+    existing_like = Like.query.filter_by(user_id=current_user.id, post_id=post_id).first()
+    if existing_like:
+        db.session.delete(existing_like)
+        action = 'unliked'
+    else:
+        like = Like(user_id=current_user.id, post_id=post_id)
+        db.session.add(like)
+        action = 'liked'
+        if post.user_id != current_user.id:
+            notification = Notification(
+                user_id=post.user_id,
+                from_user_id=current_user.id,
+                post_id=post.id,
+                title='إعجاب جديد',
+                message=f'{current_user.full_name} أعجب بمنشورك',
+                notification_type='like'
+            )
+            db.session.add(notification)
+    try:
+        db.session.commit()
+        return jsonify({'status': 'success', 'action': action, 'like_count': post.like_count()})
+    except:
+        db.session.rollback()
+        return jsonify({'error': 'حدث خطأ'}), 500
+
+@main.route('/add_comment', methods=['POST'])
+@login_required
+def add_comment():
+    post_id = request.form.get('post_id')
+    content = request.form.get('content', '').strip()
+    if not content:
+        return jsonify({'error': 'يرجى إدخال تعليق'}), 400
+    post = Post.query.get_or_404(post_id)
+    comment = Comment(user_id=current_user.id, post_id=post_id, content=content)
+    try:
+        db.session.add(comment)
+        if post.user_id != current_user.id:
+            notification = Notification(
+                user_id=post.user_id,
+                from_user_id=current_user.id,
+                post_id=post.id,
+                title='تعليق جديد',
+                message=f'{current_user.full_name} علق على منشورك',
+                notification_type='comment'
+            )
+            db.session.add(notification)
+        db.session.commit()
+        return jsonify({
+            'status': 'success',
+            'comment': {
+                'id': comment.id,
+                'content': comment.content,
+                'author': comment.author.full_name,
+                'author_avatar': comment.author.avatar,
+                'created_at': comment.created_at.strftime('%Y-%m-%d %H:%M')
+            }
+        })
+    except:
+        db.session.rollback()
+        return jsonify({'error': 'حدث خطأ'}), 500
+
+@main.route('/messages')
+@login_required
+def messages():
+    conversations = db.session.query(User).join(
+        Message, (Message.sender_id == User.id) | (Message.recipient_id == User.id)
+    ).filter(
+        (Message.sender_id == current_user.id) | (Message.recipient_id == current_user.id),
+        User.id != current_user.id
+    ).distinct().all()
+    return render_template('messages.html', conversations=conversations)
+
+@main.route('/chat/<int:user_id>')
+@login_required
+def chat(user_id):
+    user = User.query.get_or_404(user_id)
+    messages = Message.query.filter(
+        ((Message.sender_id == current_user.id) & (Message.recipient_id == user_id)) |
+        ((Message.sender_id == user_id) & (Message.recipient_id == current_user.id))
+    ).order_by(Message.created_at.asc()).all()
+    unread_messages = Message.query.filter(
+        Message.sender_id == user_id,
+        Message.recipient_id == current_user.id,
+        Message.is_read == False
+    ).all()
+    for msg in unread_messages:
+        msg.is_read = True
+    db.session.commit()
+    return render_template('chat.html', user=user, messages=messages)
+
+@main.route('/uploads/<path:filename>')
+def uploaded_file(filename):
+    return send_from_directory(current_app.config['UPLOAD_FOLDER'], filename)
+
+# باقي أحداث Socket.IO, الإشعارات, البحث, الإعدادات, حذف المنشورات/القصص, تحديث الغلاف ...

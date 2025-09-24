@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<h2>يتابع {{ user.username }}</h2>{% for u in following %}<div>{{ u.username }}</div>{% endfor %}{% endblock %}
